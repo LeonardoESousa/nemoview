@@ -11,7 +11,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from nemoview.dashboard_core import (HC, Workspace, example_uploads, forster_radius,
     group_uploads, kinetics, spectrum_color, spectrum_display, validate_upload,
-    format_number, relaxation_yields, relaxation_targets, emission_weighted_susceptibility)
+    format_number, relaxation_yields, relaxation_targets, emission_weighted_susceptibility,
+    visible_rates, emission_visibility)
 from nemoview.dashboard_plots import (COLORS, add_spectrum, energy_diagram, figure,
     geometry_network, vial_svg, original_energy_diagram, spectral_limits)
 
@@ -229,7 +230,7 @@ def spectra_view(ws, conditions):
             exports[f"geometry-{i+1}.csv"] = breakdown.to_csv(index=False)
             if emission and vials:
                 nm = spectrum_display(spectrum, True, True)
-                vial_data.append((label, spectrum_color(nm.Energy, nm.Diffrate)))
+                vial_data.append((label, emission_visibility(nm.Energy, nm.Diffrate)))
         except Exception as exc:
             st.error(f"{label}: {exc}")
     limits = spectral_limits(support)
@@ -249,11 +250,17 @@ def spectra_view(ws, conditions):
         with vial_panel:
             with st.container(border=True):
                 st.markdown("**Visible emission**")
-                for label, color in vial_data:
-                    st.image(vial_svg(color), width=150)
+                for label, visibility in vial_data:
+                    st.image(vial_svg(visibility["color"]), width=150)
                     st.caption(label)
-                    st.caption(color or "No visible emission")
-                st.caption("Relative emission hue · CIE 1931 · 380–780 nm. Brightness is normalized; this is not solution color under room light.")
+                    if visibility["band"] != "Visible":
+                        st.warning(visibility["band"] + " emission · outside the visible range")
+                    elif visibility["color"] is None:
+                        st.info("Less than 1% of emission lies in the visible range.")
+                    if visibility["peak_nm"] is not None:
+                        st.caption(f"Peak: {visibility['peak_nm']:.1f} nm · "
+                                   f"Visible fraction: {visibility['visible_fraction']:.1%}")
+                st.caption("Relative emission hue · CIE 1931 · 380–780 nm. Brightness is normalized. Neutral vials flag UV/IR peaks or less than 1% visible emission; this is not solution color under room light.")
     if stats:
         st.subheader("Peak positions & lifetimes")
         st.caption("Peaks refer to the displayed density; converting an emission density from eV to nm can shift its maximum.")
@@ -369,14 +376,26 @@ def levels_view(ws, conditions):
                 st.subheader(name)
                 with st.container(border=True):
                     st.subheader("Predicted photophysics")
-                    diagram = original_energy_diagram(rates, cutoff, labels, mode=diagram_mode)
-                    st.image(diagram, width="stretch")
+                    resize = st.toggle("Resize diagram with mouse", key="resize-enabled-" + name)
+                    size = None
+                    resize_key = "diagram-canvas-" + name
+                    if resize:
+                        from nemoview.diagram_resize import diagram_size, resizable_diagram
+                        if st.button("Reset diagram size", key="reset-size-" + name):
+                            st.session_state.pop(resize_key, None)
+                        size = diagram_size(resize_key)
+                    diagram = original_energy_diagram(rates, cutoff, labels, mode=diagram_mode, figsize=size)
+                    if resize:
+                        resizable_diagram(diagram, resize_key)
+                        st.caption("Drag the bottom-right corner. Release to redraw with more spacing; downloads use the resized layout. Scroll horizontally if needed.")
+                    else:
+                        st.image(diagram, width="stretch")
                     png_button, pdf_button = st.columns(2)
                     png_button.download_button("Download PNG", diagram, "energy-diagram.png",
                                        "image/png", key="diagram-" + name, width="stretch")
-                    pdf_button.download_button("Download PDF", original_energy_diagram(rates, cutoff, labels, "pdf", mode=diagram_mode),
+                    pdf_button.download_button("Download PDF", original_energy_diagram(rates, cutoff, labels, "pdf", mode=diagram_mode, figsize=size),
                                        "energy-diagram.pdf", "application/pdf", key="diagram-pdf-" + name, width="stretch")
-                    st.caption("Transition-derived energy landscape. Shading indicates non-radiative relaxation.")
+                    st.caption("Transition-derived energy landscape. Shading indicates non-radiative relaxation. Overlapping level labels show the lower energy of the group.")
                     targets = relaxation_targets(rates)
                     if targets:
                         st.caption("Assumed instantaneous relaxation: " + ", ".join(f"{s} → {t}" for s, t in targets.items())
@@ -407,16 +426,24 @@ def levels_view(ws, conditions):
                     c2.download_button("Download kinetics & PL", pop.to_csv(index=False).encode(), key + ".csv", "text/csv",
                             key="download-" + key, icon=":material/download:")
                     
-            table = rates.rename(columns={"Rate": "Rate (s⁻¹)", "Error": "Error (s⁻¹)", "Prob": "Yield (%)",
+            unresolved = pop.attrs.get("unresolved_yields_percent", {})
+            if unresolved:
+                st.warning("Missing outgoing rates: " + ", ".join(
+                    f"{state}: {value:.2f}% unresolved population" for state, value in sorted(unresolved.items()))
+                    + ". Only available ensemble rates are used; no decay from these states is assumed. "
+                      "S₀ therefore need not reach 100%.")
+            filtered = visible_rates(rates, cutoff)
+            table = filtered.rename(columns={"Rate": "Rate (s⁻¹)", "Error": "Error (s⁻¹)", "Prob": "Yield (%)",
                 "AvgDE+L": "Mean gap (eV)", "AvgCoupling": "Coupling (meV)",
                 "AvgSigma": "Width (eV)", "AvgConc": "Participation (%)"})
             display_table = table.drop(columns=["Rate (s⁻¹)", "Error (s⁻¹)"]).copy()
             display_table.insert(1, "Rate ± error (s⁻¹)",
-                                 [format_number(r, e, "") for r, e in zip(rates.Rate, rates.Error)])
+                                 [format_number(r, e, "") for r, e in zip(filtered.Rate, filtered.Error)])
             st.dataframe(display_table, hide_index=True, width="stretch", column_config={
                 **{c: st.column_config.NumberColumn(format="%.2f") for c in ["Yield (%)", "Participation (%)"]},
                 **{c: st.column_config.NumberColumn(format="%.3f") for c in ["Mean gap (eV)", "Coupling (meV)", "Width (eV)"]}})
-            st.caption("S0 channels: cumulative kinetic yields, checked against the infinite-time solution, including recycling. Other channels: local branching percentages. A displayed 0.00% may be nonzero below the rounding precision.")
+            st.caption(f"Table and rate download use the {cutoff}% yield cutoff; kinetics uses all rates. "
+                       "S0 channels: cumulative kinetic yields, checked against the infinite-time solution, including recycling. Other channels: local branching percentages. A displayed 0.00% may be nonzero below the rounding precision.")
             a, _ = st.columns([1.1, 1])
             with a:
                 download_table(table, "Download rates", "rates-" + name)

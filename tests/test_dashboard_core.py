@@ -83,8 +83,10 @@ def test_kinetics_matches_analytic_decay_and_conserves_mass():
     assert np.allclose(result.S1, 100*np.exp(-1e8*result["Time (s)"]), atol=1e-8)
     assert np.allclose(result.S0 + result.S1, 100)
     assert np.allclose(result["PL (s⁻¹)"], result.S1/100*1e8)
-    with pytest.raises(ValueError, match="T1 ensemble"):
-        kinetics(pd.DataFrame({"Transition": ["S1~>T1"], "Rate": [1e8]}), "S1", -12, -6)
+    incomplete = kinetics(pd.DataFrame({"Transition": ["S1~>T1"], "Rate": [1e8]}), "S1", -12, -6)
+    assert incomplete.S0.iloc[-1] == 0
+    assert incomplete.T1.iloc[-1] == pytest.approx(100, abs=2e-4)
+    assert "T1" in incomplete.attrs["unresolved_yields_percent"]
 
 
 

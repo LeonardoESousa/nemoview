@@ -142,15 +142,24 @@ class Workspace:
             elif operation == "absorption":
                 result = mol.complete_abs(state, (eps, nr), nstates=nstates)
             elif operation == "rates":
-                # S0 has absorption, but no outgoing emission/rates. Exclude it
-                # while retaining the actual Molecule.rates corrected-yield API.
-                ground = mol.ensembles.pop("S0", None)
-                try:
-                    result = mol.rates((eps, nr), ensemble_average=average,
-                                       states=limits, initial_state=state)
-                finally:
-                    if ground is not None:
-                        mol.ensembles["S0"] = ground
+                # Compile the available Molecule ensembles without NEMO's
+                # complete-network yield correction (missing ensembles are OK).
+                from nemo.nemo import compile_rates
+                excited = [e for state_name, e in mol.ensembles.items() if state_name != "S0"]
+                result = compile_rates((eps, nr), excited, ensemble_average=average,
+                                       states=limits or (MAX_STATES, MAX_STATES))
+                if limits is None and not result.empty:
+                    # Keep NEMO's upper-state trimming, but never trim away an
+                    # uploaded initial state, e.g. S2 when only S1-S3 exist.
+                    parsed = result.Transition.str.extract(r"^([ST]\d+)(?:->|~>)([ST]\d+)$")
+                    caps = {}
+                    for spin in "ST":
+                        highest = max([int(v[1:]) for v in parsed.to_numpy().ravel() if v[0] == spin] or [0])
+                        uploaded = max([int(v[1:]) for v in mol.states if v[0] == spin] or [0])
+                        caps[spin] = max(uploaded, highest-2 if highest > 2 else highest)
+                    keep = parsed.apply(lambda col: col.map(lambda v: int(v[1:]) <= caps[v[0]])).all(axis=1)
+                    result = result.loc[keep].reset_index(drop=True)
+                result = relaxation_yields(result, state)
             else:
                 result = mol.breakdown(state, (eps, nr))
         finally:
@@ -263,16 +272,17 @@ def format_number(rate, error_rate, unit="s^-1"):
 
 
 def relaxation_targets(rates):
-    """Unmodelled higher states relax to the lowest state of the same spin."""
+    """Relax only to an available lower state of the same spin."""
     parsed = rates.Transition.str.extract(r"^([ST]\d+)(->|~>)([ST]\d+)$")
     outgoing = set(parsed.loc[rates.Rate.to_numpy() > 0, 0])
     missing = (set(parsed[2]) - outgoing) - {"S0"}
     targets = {}
     for state in sorted(missing):
-        target = state[0] + "1"
-        if state == target or target not in outgoing:
-            raise ValueError(f"Cannot model {state} relaxation: upload a {target} ensemble with outgoing rates.")
-        targets[state] = target
+        lower = [s for s in outgoing if s[0] == state[0] and int(s[1:]) < int(state[1:])]
+        if lower:
+            targets[state] = min(lower, key=lambda s: int(s[1:]))
+        # Otherwise leave this state unresolved; do not invent an upward or
+        # cross-spin relaxation, a lifetime, or an S0 deactivation rate.
     return targets
 
 
@@ -305,13 +315,17 @@ def relaxation_yields(rates, initial):
         if new <= reachable:
             break
         reachable |= new
-    states = sorted(reachable)
+    outgoing = set(source[values > 0])
+    unresolved = reachable - outgoing
+    states = sorted(reachable & outgoing)
     index = {s: i for i, s in enumerate(states)}
     q = np.zeros((len(states), len(states)))
     for s, d, p in zip(source, destination, branching):
         if s in index and d in index:
             q[index[s], index[d]] += p
     p0 = np.zeros(len(states))
+    if initial not in index:
+        raise ValueError("Initial state has no available outgoing rates.")
     p0[index[initial]] = 1
     try:
         visits = np.linalg.solve(np.eye(len(states))-q.T, p0)
@@ -319,14 +333,16 @@ def relaxation_yields(rates, initial):
         raise ValueError("The reachable kinetic network has no complete decay path to S0.") from exc
     terminal = parsed[2].eq("S0").to_numpy()
     final = np.array([visits[index[s]]*p if s in index else 0. for s,p in zip(source,branching)])
-    if not np.isclose(final[terminal].sum(), 1., rtol=1e-6, atol=1e-9):
+    unresolved_yields = {s: float(final[destination == s].sum()*100) for s in unresolved}
+    if not np.isclose(final[terminal].sum() + sum(unresolved_yields.values())/100, 1., rtol=1e-6, atol=1e-9):
         raise ValueError("Integrated decay yields do not sum to 100%; check missing decay channels.")
     result.loc[terminal, "Prob"] = 100*np.maximum(final[terminal], 0)
+    result.attrs["unresolved_yields_percent"] = unresolved_yields
     return result
 
 
 def kinetics(rates, initial, log_start=-12, log_end=1, points=260):
-    """Integrate populations and individual S0 fluxes to 99.9999% completion.
+    """Integrate until 99.9999% reaches S0 or an unresolved missing ensemble.
 
     A small absorbing-state matrix handles every terminal channel separately.
     Stochastic scaling/squaring keeps very stiff recycling networks stable;
@@ -355,6 +371,7 @@ def kinetics(rates, initial, log_start=-12, log_end=1, points=260):
         matrix[j, i] += rate
         if kind == "->" and dest == "S0":
             radiative[i] += rate
+    active = np.flatnonzero(-np.diag(matrix)[:len(excited)] > 0)
     scale = float(np.max(-np.diag(matrix)))
     if scale <= 0:
         raise ValueError("The kinetic network has no decay to S0.")
@@ -383,7 +400,7 @@ def kinetics(rates, initial, log_start=-12, log_end=1, points=260):
     horizon = 1. / scale
     for _ in range(310):
         final = population(horizon)
-        if final[:len(excited)].sum() <= 1e-6:
+        if final[active].sum() <= 1e-6:
             break
         horizon *= 10.
         if not np.isfinite(horizon):
@@ -406,7 +423,37 @@ def kinetics(rates, initial, log_start=-12, log_end=1, points=260):
     frame.attrs["terminal_rows"] = terminal_rows
     frame.attrs["ground_percent"] = float(frame.S0.iloc[-1])
     frame.attrs["convergence_time"] = float(horizon)
+    frame.attrs["unresolved_yields_percent"] = {
+        state: float(frame[state].iloc[-1]) for state in corrected.attrs.get("unresolved_yields_percent", {})}
+    for state, expected in corrected.attrs.get("unresolved_yields_percent", {}).items():
+        if not np.isclose(frame[state].iloc[-1], expected, rtol=1e-5, atol=2e-4):
+            raise ValueError("Unresolved population disagrees with integrated yields.")
     return frame
+
+
+def visible_rates(rates, cutoff):
+    """Display filter shared by the diagram and table; never alter kinetics."""
+    return rates.loc[np.isfinite(rates.Rate) & (rates.Rate > 0) & (rates.Prob >= cutoff)].copy()
+
+
+def emission_visibility(wavelength, intensity):
+    """Report full-spectrum location before normalizing a visible tail to RGB."""
+    x, y = np.asarray(wavelength, float), np.asarray(intensity, float)
+    keep = np.isfinite(x) & np.isfinite(y) & (x > 0) & (y >= 0)
+    x, y = x[keep], y[keep]
+    order = np.argsort(x)
+    x, y = x[order], y[order]
+    if len(x) < 2 or y.max() <= 0:
+        return dict(color=None, band="No emission", peak_nm=None, visible_fraction=0.)
+    peak = float(x[np.argmax(y)])
+    total = np.trapz(y, x)
+    grid = np.unique(np.r_[380., x[(x > 380) & (x < 780)], 780.])
+    visible = np.trapz(np.interp(grid, x, y, left=0., right=0.), grid)
+    fraction = float(np.clip(visible/total, 0, 1)) if total > 0 else 0.
+    band = "Ultraviolet" if peak < 380 else "Infrared" if peak > 780 else "Visible"
+    # A neutral vial explicitly represents an out-of-band dominant peak.
+    color = spectrum_color(x, y) if band == "Visible" and fraction >= .01 else None
+    return dict(color=color, band=band, peak_nm=peak, visible_fraction=fraction)
 
 
 def forster_radius(absorption, emission, rate, rate_error, kappa2):

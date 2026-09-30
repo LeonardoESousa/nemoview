@@ -8,11 +8,11 @@ import plotly.graph_objects as go
 COLORS = ["#39c6bc", "#ffb85c", "#a69cff", "#f47caa", "#6bb8ff", "#afd77c"]
 
 
-def original_energy_diagram(rates, cutoff=5, labels=False, output_format="png", mode="Dark"):
+def original_energy_diagram(rates, cutoff=5, labels=False, output_format="png", mode="Dark", figsize=None):
     """Render transition-derived levels using the publication layout."""
     from nemoview.energy_landscape import render_energy_landscape
     import gc
-    result = render_energy_landscape(rates, cutoff, labels, output_format, mode)
+    result = render_energy_landscape(rates, cutoff, labels, output_format, mode, figsize=figsize)
     gc.collect()
     return result
 
@@ -133,7 +133,7 @@ def energy_diagram(rates, cutoff=5, labels=False):
         fig.add_annotation(x=i, y=max(levels[state]), text=state, showarrow=False, yshift=15,
                            font=dict(color=color, size=15))
     for initial, target, base, end, row in groups:
-        if row.Prob < cutoff:
+        if row.Prob <= cutoff:
             continue
         x0, x1 = positions[initial], positions[target]
         color = COLORS[0] if "->" in row.Transition else COLORS[2]
