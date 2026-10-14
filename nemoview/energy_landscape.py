@@ -12,6 +12,38 @@ from nemoview.dashboard_core import _format_rate_components, relaxation_targets,
 _LOCK = threading.RLock()
 
 
+def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source, target):
+    """Choose a bend in display coordinates that clears intermediate level bars."""
+    obstacles = []
+    padding = 5 * ax.figure.dpi / 72
+    for state, energies in levels.items():
+        if state in (source, target):
+            continue
+        corners = ax.transData.transform([
+            (centers[state] - half, min(energies)),
+            (centers[state] + half, max(energies))])
+        obstacles.append((corners[0] - padding, corners[1] + padding))
+    if not obstacles:
+        return preferred
+    a, b = ax.transData.transform([start, finish])
+    midpoint = (a + b) / 2
+    delta = b - a
+    t = np.linspace(0, 1, 161)[:, None]
+    best, best_score = preferred, None
+    for factor in (1., .75, .5, .25, 0., 1.5, 2., -.25, -.5, -.75, -1., -1.5, -2.):
+        radius = preferred * factor
+        control = midpoint + radius * np.array([delta[1], -delta[0]])
+        points = (1-t)**2 * a + 2*(1-t)*t * control + t**2 * b
+        hits = sum(np.any(np.all((points >= low) & (points <= high), axis=1))
+                   for low, high in obstacles)
+        # Preserve the energy-based side when equally clear; prefer a small
+        # adjustment to the original radius over an unnecessarily large loop.
+        score = (hits, factor < 0, abs(factor - 1))
+        if best_score is None or score < best_score:
+            best, best_score = radius, score
+    return best
+
+
 def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", mode="Dark", figsize=None):
     if mode not in ("Light", "Dark"):
         raise ValueError("Diagram mode must be Light or Dark.")
@@ -146,9 +178,14 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
                     1 if centers[target] > centers[state] else -1)
                 start = (centers[state]+direction*half, base)
                 finish = (centers[target]-direction*half, end)
-                # Reversing endpoints already reverses the visual bend.
-                # Keep the same signed radius so ISC goes above, rISC below.
-                curvature = -.25
+                # Upward concavity for uphill transitions, downward concavity
+                # for downhill transitions, independent of horizontal direction.
+                # Compare the displayed state levels: transition-derived endpoints
+                # can differ between forward and reverse ensemble averages.
+                uphill = min(levels[target]) > min(levels[state])
+                curvature = (.25 if uphill else -.25) * direction
+                curvature = _arrow_curvature(ax, start, finish, curvature,
+                                             levels, centers, half, state, target)
             arrow = FancyArrowPatch(start, finish, connectionstyle=f"arc3,rad={curvature}",
                 arrowstyle="-|>", mutation_scale=10, linewidth=1.6,
                 linestyle="solid" if radiative or target != "S0" else (0, (3, 2)),
@@ -171,7 +208,10 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
             direction = 1 if centers[target] > centers[source] else -1
             start = (centers[source]+direction*half, min(levels[source]))
             end = (centers[target]-direction*half, min(levels[target]))
-            ax.add_patch(FancyArrowPatch(start, end, connectionstyle="arc3,rad=0.15",
+            curvature = (.15 if end[1] > start[1] else -.15) * direction
+            curvature = _arrow_curvature(ax, start, end, curvature,
+                                         levels, centers, half, source, target)
+            ax.add_patch(FancyArrowPatch(start, end, connectionstyle=f"arc3,rad={curvature}",
                 arrowstyle="-|>", mutation_scale=9, linewidth=1.4, linestyle=":",
                 color=colors[source[0]], shrinkA=2, shrinkB=2, clip_on=False, zorder=5))
         output = BytesIO()

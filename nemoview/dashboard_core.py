@@ -433,7 +433,9 @@ def kinetics(rates, initial, log_start=-12, log_end=1, points=260):
 
 def visible_rates(rates, cutoff):
     """Display filter shared by the diagram and table; never alter kinetics."""
-    return rates.loc[np.isfinite(rates.Rate) & (rates.Rate > 0) & (rates.Prob >= cutoff)].copy()
+    return rates.loc[np.isfinite(rates.Rate) & (rates.Rate > 0)
+                     & np.isfinite(rates.Prob) & (rates.Prob.round(2) > 0)
+                     & (rates.Prob >= cutoff)].copy()
 
 
 def emission_visibility(wavelength, intensity):
