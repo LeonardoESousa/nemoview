@@ -12,7 +12,7 @@ from nemoview.dashboard_core import _format_rate_components, relaxation_targets,
 _LOCK = threading.RLock()
 
 
-def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source, target):
+def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source, target, label_boxes=()):
     """Choose a bend in display coordinates that clears intermediate level bars."""
     obstacles = []
     padding = 5 * ax.figure.dpi / 72
@@ -23,14 +23,17 @@ def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source
             (centers[state] - half, min(energies)),
             (centers[state] + half, max(energies))])
         obstacles.append((corners[0] - padding, corners[1] + padding))
-    if not obstacles:
+    if not obstacles and not label_boxes:
         return preferred
     a, b = ax.transData.transform([start, finish])
     midpoint = (a + b) / 2
     delta = b - a
-    t = np.linspace(0, 1, 161)[:, None]
+    t = np.linspace(0, 1, 321)[:, None]
     best, best_score = preferred, None
-    for factor in (1., .75, .5, .25, 0., 1.5, 2., -.25, -.5, -.75, -1., -1.5, -2.):
+    factors = (1., .75, .5, .25, 0., 1.5, 2., -.25, -.5, -.75, -1., -1.5, -2.)
+    if label_boxes:
+        factors += (2.5, -2.5, 3., -3., 4., -4.)
+    for factor in factors:
         radius = preferred * factor
         control = midpoint + radius * np.array([delta[1], -delta[0]])
         points = (1-t)**2 * a + 2*(1-t)*t * control + t**2 * b
@@ -38,7 +41,9 @@ def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source
                    for low, high in obstacles)
         # Preserve the energy-based side when equally clear; prefer a small
         # adjustment to the original radius over an unnecessarily large loop.
-        score = (hits, factor < 0, abs(factor - 1))
+        label_hits = sum(np.any(np.all((points >= low) & (points <= high), axis=1))
+                         for low, high in label_boxes)
+        score = (label_hits, hits, factor < 0, abs(factor - 1))
         if best_score is None or score < best_score:
             best, best_score = radius, score
     return best
@@ -117,6 +122,7 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
         ax.set_ylim(low-.20*span, high+.30*span)
         ax.text(-.17, .5, "Energy (eV)", transform=ax.transAxes, rotation=90,
                 color=ink, fontsize=8, ha="center", va="center")
+        state_texts = []
         for state, center in centers.items():
             values = sorted(set(round(v, 6) for v in levels[state]))
             color = colors[state[0]]
@@ -124,29 +130,30 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
                 ax.fill_between([center-half, center+half], values[0], values[-1], color=color, alpha=.10, linewidth=0)
             for energy in values:
                 ax.plot([center-half, center+half], [energy]*2, color=color, lw=2.5, solid_capstyle="butt", zorder=4)
-            ax.text(center, values[0]-.065*span, f"{state[0]}$_{{{state[1:]}}}$",
-                    ha="center", va="top", color=ink, fontsize=10)
+            state_texts.append(ax.text(center, values[0]-.065*span, f"{state[0]}$_{{{state[1:]}}}$",
+                    ha="center", va="top", color=ink, fontsize=10))
         # Convert the actual 2.5 pt stroke thickness to energy units. Labels
         # coalesce only within a state; raw levels and transition energies stay
         # unchanged. Resizing can resolve previously overlapping labels.
         bar_tolerance = (2.5/72) / (plot_height-.20) * np.ptp(ax.get_ylim())
-        label_levels = {}
-        for state, energies in levels.items():
-            groups = []
-            for energy in sorted(set(energies)):
-                if groups and (energy-groups[-1][0] < bar_tolerance or
-                               f"{energy:.2f}" == f"{groups[-1][0]:.2f}"):
-                    groups[-1].append(energy)
-                else:
-                    groups.append([energy])
-            label_levels[state] = [group[0] for group in groups]
-        # All singlet energies go in the outer left margin, triplets at right.
+        # Group bars by vertical overlap on each label side, including
+        # different state lanes. Anchor each group to one reported member.
         for spin in "ST":
             entries = sorted((energy, centers[state]) for state in spins[spin]
-                             for energy in label_levels[state])
+                             for energy in sorted(set(levels[state])))
             if not entries:
                 continue
-            values = [e for e, _ in entries]
+            groups = []
+            for entry in entries:
+                energy = entry[0]
+                if groups and (energy-groups[-1][0][0] <= bar_tolerance or
+                               f"{energy:.2f}" == f"{groups[-1][-1][0]:.2f}"):
+                    groups[-1].append(entry)
+                else:
+                    groups.append([entry])
+            values = [np.mean([energy for energy, _ in group]) for group in groups]
+            labels_here = [f"{min(group, key=lambda e: abs(e[0]-value))[0]:.2f}"
+                           for group,value in zip(groups,values)]
             positions = np.array(values, dtype=float)
             for i in range(1, len(positions)):
                 positions[i] = max(positions[i], positions[i-1]+(10/72)/(plot_height-.20)*np.ptp(ax.get_ylim()))
@@ -155,11 +162,12 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
             side = -1 if left else 1
             outer = min(centers.values())-half if left else max(centers.values())+half
             xtext = outer+side*.18
-            for (energy, center), ytext in zip(entries, positions):
-                xline = center+side*half
-                ax.plot([xline, outer+side*.045, xtext-side*.025], [energy, energy, ytext],
-                        color=muted, lw=.6, alpha=.60, zorder=1)
-                ax.text(xtext, ytext, f"{energy:.2f}", ha="right" if left else "left",
+            for (label, group), ytext in zip(zip(labels_here, groups), positions):
+                for energy, center in group:
+                    xline = center+side*half
+                    ax.plot([xline, outer+side*.045, xtext-side*.025], [energy, energy, ytext],
+                            color=muted, lw=.6, alpha=.60, zorder=1)
+                ax.text(xtext, ytext, label, ha="right" if left else "left",
                         va="center", color=ink, fontsize=8.5)
         # A single shared ground-state baseline anchors the composition.
         ax.plot([min(centers.values())-half, max(centers.values())+half], [0, 0], color=muted, lw=1.4)
@@ -202,6 +210,14 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
                        frameon=False, ncol=1, fontsize=8, labelcolor=ink,
                        handlelength=1.8, borderaxespad=0., labelspacing=.30)
         # Show the assumed pathways explicitly without inventing finite rates.
+        # Include the actual typographic extents when routing dotted arrows.
+        renderer = fig.canvas.get_renderer()
+        pad = 3.0 * fig.dpi / 72
+        label_boxes = []
+        for artist in state_texts:
+            bbox = artist.get_window_extent(renderer)
+            label_boxes.append((np.array([bbox.x0-pad, bbox.y0-pad]),
+                                np.array([bbox.x1+pad, bbox.y1+pad])))
         for source, target in relaxations.items():
             if source not in centers or target not in centers:
                 continue
@@ -210,7 +226,7 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
             end = (centers[target]-direction*half, min(levels[target]))
             curvature = (.15 if end[1] > start[1] else -.15) * direction
             curvature = _arrow_curvature(ax, start, end, curvature,
-                                         levels, centers, half, source, target)
+                                         levels, centers, half, source, target, label_boxes)
             ax.add_patch(FancyArrowPatch(start, end, connectionstyle=f"arc3,rad={curvature}",
                 arrowstyle="-|>", mutation_scale=9, linewidth=1.4, linestyle=":",
                 color=colors[source[0]], shrinkA=2, shrinkB=2, clip_on=False, zorder=5))

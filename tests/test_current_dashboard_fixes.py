@@ -67,6 +67,29 @@ def test_overlapping_energy_labels_coalesce_without_changing_rates():
     pd.testing.assert_frame_equal(original,rates)
 
 
+def test_same_rounded_energy_shares_a_label_across_triplet_lanes():
+    rates = pd.DataFrame({
+        "Transition": ["S1->S0", "S1~>T2", "S1~>T3", "T1->S0"],
+        "Rate": [1.] * 4, "Error": [0.] * 4, "Prob": [100.] * 4,
+        "AvgDE+L": [3.25, -.022, -.019, 2.56],
+    })
+    original = rates.copy(deep=True)
+
+    def inspect(fig, *args, **kwargs):
+        axes = fig.axes[0]
+        labels = [text.get_text() for text in axes.texts]
+        assert labels.count("3.23") == 1
+        assert {"T$_{2}$", "T$_{3}$"} <= set(labels)
+        bars = [line.get_ydata()[0] for line in axes.lines
+                if line.get_linewidth() == 2.5]
+        assert any(np.isclose(bars, 3.228))
+        assert any(np.isclose(bars, 3.231))
+
+    with patch.object(Figure, "savefig", inspect):
+        render_energy_landscape(rates)
+    pd.testing.assert_frame_equal(original, rates)
+
+
 def test_table_cutoff_keeps_exact_threshold_and_excludes_zero_rates():
     rates=pd.DataFrame({'Rate':[1.,2.,0.,3.], 'Prob':[4.99,5.,100.,99.]})
     assert list(visible_rates(rates,5).index)==[1,3]
@@ -78,3 +101,48 @@ def test_resize_changes_canvas_dimensions():
     import struct
     image=render_energy_landscape(rates,figsize=(6.,3.))
     assert struct.unpack('>II',image[16:24])==(3200,1600)
+
+
+def test_visually_overlapping_triplet_bars_with_different_rounded_values_share_label():
+    rates = pd.DataFrame({
+        "Transition": ["S1->S0", "S1~>T2", "S1~>T3", "T1->S0"],
+        "Rate": [1.] * 4, "Error": [0.] * 4, "Prob": [100.] * 4,
+        "AvgDE+L": [3.25, -.038, -.012, 2.56],
+    })
+
+    def inspect(fig, *args, **kwargs):
+        axes = fig.axes[0]
+        labels = [text.get_text() for text in axes.texts]
+        assert sum(label in ("3.21", "3.24") for label in labels) == 1
+        bars = [line.get_ydata()[0] for line in axes.lines if line.get_linewidth() == 2.5]
+        assert any(np.isclose(bars, 3.212))
+        assert any(np.isclose(bars, 3.238))
+
+    with patch.object(Figure, "savefig", inspect):
+        render_energy_landscape(rates, figsize=(4.5, 3.8))
+
+
+def test_dotted_relaxation_arrows_clear_state_label_boxes():
+    rates = pd.DataFrame({
+        "Transition": ["S1->S0", "S1~>T2", "S1~>T3", "T1->S0", "T1~>S1"],
+        "Rate": [1.] * 5, "Error": [0.] * 5, "Prob": [100.] * 5,
+        "AvgDE+L": [2.665, .014, .033, 2.254, .362],
+    })
+
+    def inspect(fig, *args, **kwargs):
+        ax = fig.axes[0]
+        renderer = fig.canvas.get_renderer()
+        labels = [text.get_window_extent(renderer).padded(1.) for text in ax.texts
+                  if text.get_text().startswith(("S$", "T$"))]
+        arrows = [arrow for arrow in ax.patches if arrow.get_linestyle() == ":"]
+        assert len(arrows) == 2
+        for arrow in arrows:
+            path = arrow.get_transform().transform_path(arrow.get_path())
+            points = np.vstack([curve(np.linspace(0, 1, 200))
+                                for curve, code in path.iter_bezier() if code != 79])
+            assert not any(np.any((points[:,0] >= box.x0) & (points[:,0] <= box.x1)
+                                  & (points[:,1] >= box.y0) & (points[:,1] <= box.y1))
+                           for box in labels)
+
+    with patch.object(Figure, "savefig", inspect):
+        render_energy_landscape(rates, labels=True, figsize=(4.5,3.8))
