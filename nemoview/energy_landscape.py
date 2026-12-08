@@ -13,7 +13,10 @@ _LOCK = threading.RLock()
 
 
 def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source, target, label_boxes=()):
-    """Choose a bend in display coordinates that clears intermediate level bars."""
+    """Choose a bend in display coordinates that clears bars and labels."""
+    isc = source.startswith("S") and target.startswith("T")
+    downhill_relaxation = bool(label_boxes) and source[0] == target[0] and finish[1] <= start[1]
+    use_preferred_lane = isc or downhill_relaxation
     obstacles = []
     padding = 5 * ax.figure.dpi / 72
     for state, energies in levels.items():
@@ -23,7 +26,7 @@ def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source
             (centers[state] - half, min(energies)),
             (centers[state] + half, max(energies))])
         obstacles.append((corners[0] - padding, corners[1] + padding))
-    if not obstacles and not label_boxes:
+    if not obstacles and not label_boxes and not use_preferred_lane:
         return preferred
     a, b = ax.transData.transform([start, finish])
     midpoint = (a + b) / 2
@@ -33,17 +36,30 @@ def _arrow_curvature(ax, start, finish, preferred, levels, centers, half, source
     factors = (1., .75, .5, .25, 0., 1.5, 2., -.25, -.5, -.75, -1., -1.5, -2.)
     if label_boxes:
         factors += (2.5, -2.5, 3., -3., 4., -4.)
-    for factor in factors:
-        radius = preferred * factor
+    if use_preferred_lane:
+        # A long relaxation can need a deeper bend to get under an
+        # intervening state label. Try that before moving above the bars.
+        magnitudes = (.025, .05, .10, .15, .20, .25, .30, .35, .40, .45, .50,
+                      .55, .60, .65, .70, .75, .80, .90, 1., 1.15, 1.30, 1.50)
+        radii = [preferred, 0.] + [sign * radius for sign in (-1, 1) for radius in magnitudes]
+    else:
+        radii = [preferred * factor for factor in factors]
+    for radius in radii:
         control = midpoint + radius * np.array([delta[1], -delta[0]])
         points = (1-t)**2 * a + 2*(1-t)*t * control + t**2 * b
         hits = sum(np.any(np.all((points >= low) & (points <= high), axis=1))
                    for low, high in obstacles)
-        # Preserve the energy-based side when equally clear; prefer a small
-        # adjustment to the original radius over an unnecessarily large loop.
         label_hits = sum(np.any(np.all((points >= low) & (points <= high), axis=1))
                          for low, high in label_boxes)
-        score = (label_hits, hits, factor < 0, abs(factor - 1))
+        distance = abs(radius - preferred)
+        if use_preferred_lane:
+            x0, y0, x1, y1 = ax.bbox.extents
+            outside = np.any((points[:, 0] < x0) | (points[:, 0] > x1) |
+                             (points[:, 1] < y0) | (points[:, 1] > y1))
+            side_cost = 0 if radius * preferred > 0 else (1 if radius == 0 else 2)
+            score = (outside, label_hits, hits, side_cost, distance)
+        else:
+            score = (label_hits, hits, radius * preferred < 0, distance)
         if best_score is None or score < best_score:
             best, best_score = radius, score
     return best
@@ -172,6 +188,14 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
         # A single shared ground-state baseline anchors the composition.
         ax.plot([min(centers.values())-half, max(centers.values())+half], [0, 0], color=muted, lw=1.4)
         ax.text(np.mean(list(centers.values())), -.085*span, "S$_0$", ha="center", va="top", color=ink, fontsize=10)
+        # Include the actual typographic extents when routing ISC and relaxation.
+        renderer = fig.canvas.get_renderer()
+        pad = 3.0 * fig.dpi / 72
+        label_boxes = []
+        for artist in state_texts:
+            bbox = artist.get_window_extent(renderer)
+            label_boxes.append((np.array([bbox.x0-pad, bbox.y0-pad]),
+                                np.array([bbox.x1+pad, bbox.y1+pad])))
         handles, legend_text = [], []
         for index, (state, target, base, end, row) in enumerate(edges):
             color = colors[state[0]]
@@ -192,8 +216,14 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
                 # can differ between forward and reverse ensemble averages.
                 uphill = min(levels[target]) > min(levels[state])
                 curvature = (.25 if uphill else -.25) * direction
+                isc = state.startswith("S") and target.startswith("T")
+                if isc:
+                    # Arc3's sign is relative to the direction of travel.
+                    # Put ISC above the levels, independent of the energy gap.
+                    curvature = -.25 * direction
                 curvature = _arrow_curvature(ax, start, finish, curvature,
-                                             levels, centers, half, state, target)
+                                             levels, centers, half, state, target,
+                                             label_boxes if isc else ())
             arrow = FancyArrowPatch(start, finish, connectionstyle=f"arc3,rad={curvature}",
                 arrowstyle="-|>", mutation_scale=10, linewidth=1.6,
                 linestyle="solid" if radiative or target != "S0" else (0, (3, 2)),
@@ -210,21 +240,15 @@ def render_energy_landscape(rates, cutoff=5, labels=False, output_format="png", 
                        frameon=False, ncol=1, fontsize=8, labelcolor=ink,
                        handlelength=1.8, borderaxespad=0., labelspacing=.30)
         # Show the assumed pathways explicitly without inventing finite rates.
-        # Include the actual typographic extents when routing dotted arrows.
-        renderer = fig.canvas.get_renderer()
-        pad = 3.0 * fig.dpi / 72
-        label_boxes = []
-        for artist in state_texts:
-            bbox = artist.get_window_extent(renderer)
-            label_boxes.append((np.array([bbox.x0-pad, bbox.y0-pad]),
-                                np.array([bbox.x1+pad, bbox.y1+pad])))
         for source, target in relaxations.items():
             if source not in centers or target not in centers:
                 continue
             direction = 1 if centers[target] > centers[source] else -1
             start = (centers[source]+direction*half, min(levels[source]))
             end = (centers[target]-direction*half, min(levels[target]))
-            curvature = (.15 if end[1] > start[1] else -.15) * direction
+            # Downhill dotted paths start with a shallow bend below the
+            # levels. The router can deepen it for intervening labels.
+            curvature = .10 * direction if end[1] <= start[1] else .15 * direction
             curvature = _arrow_curvature(ax, start, end, curvature,
                                          levels, centers, half, source, target, label_boxes)
             ax.add_patch(FancyArrowPatch(start, end, connectionstyle=f"arc3,rad={curvature}",

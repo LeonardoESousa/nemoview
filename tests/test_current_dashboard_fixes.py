@@ -146,3 +146,47 @@ def test_dotted_relaxation_arrows_clear_state_label_boxes():
 
     with patch.object(Figure, "savefig", inspect):
         render_energy_landscape(rates, labels=True, figsize=(4.5,3.8))
+
+
+@pytest.mark.parametrize("isc_gaps,figsize", [
+    ((.014, .033), (3.5, 2.8)),       # both triplets slightly above S1
+    ((-.029, -.015), (3.5, 2.8)),     # both slightly below S1
+    ((.014, .033), (5., 4.)),         # custom export size
+])
+def test_isc_above_and_triplet_relaxation_below(isc_gaps, figsize):
+    rates = pd.DataFrame({
+        "Transition": ["S1->S0", "S1~>T2", "S1~>T3", "T1->S0", "T1~>S1"],
+        "Rate": [1.] * 5, "Error": [0.] * 5, "Prob": [100.] * 5,
+        "AvgDE+L": [2.665, *isc_gaps, 2.254, .362],
+    })
+    original = rates.copy(deep=True)
+
+    def inspect(fig, *args, **kwargs):
+        ax = fig.axes[0]
+        labels = [text.get_window_extent(fig.canvas.get_renderer()).padded(1.)
+                  for text in ax.texts if text.get_text().startswith(("S$", "T$"))]
+        isc, dotted = [], []
+        for arrow in ax.patches:
+            start, end = arrow._posA_posB
+            style = arrow.get_connectionstyle()
+            if arrow.get_linestyle() == ":":
+                dotted.append(arrow)
+                assert style.rad * (end[0] - start[0]) > 0
+            elif end[0] > start[0]:
+                isc.append(arrow)
+                assert style.rad * (end[0] - start[0]) < 0
+        assert len(isc) == len(dotted) == 2
+
+        for arrow in isc + dotted:
+            path = arrow.get_transform().transform_path(arrow.get_path())
+            points = np.vstack([curve(np.linspace(0, 1, 200))
+                                for curve, code in path.iter_bezier() if code != 79])
+            assert not any(np.any((points[:, 0] >= label.x0) & (points[:, 0] <= label.x1) &
+                                  (points[:, 1] >= label.y0) & (points[:, 1] <= label.y1))
+                           for label in labels)
+            assert points[:, 1].min() >= ax.bbox.ymin
+            assert points[:, 1].max() <= ax.bbox.ymax
+
+    with patch.object(Figure, "savefig", inspect):
+        render_energy_landscape(rates, labels=True, figsize=figsize)
+    pd.testing.assert_frame_equal(original, rates)
