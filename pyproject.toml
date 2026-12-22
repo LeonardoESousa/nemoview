@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel", "build"]
+requires = ["setuptools>=77", "wheel", "build"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ dynamic = ["version"]
 description = 'Visualization tool for NEMO ensembles'
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file =  "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Leonardo Evaristo de Sousa", email = "ledso@dtu.dk" }]
 urls = { Homepage = "https://github.com/LeonardoESousa/nemoview" }
 
@@ -17,10 +18,10 @@ dependencies = [
   'plotly>=5.24,<7',
   'matplotlib>=3.9,<4',
   'IPython>=8',
-  'numpy>=1.26,<2',
-  'pandas>=1.5,<2',
-  'scipy>=1.10,<2',
-  'nemophoto @ git+https://github.com/LeonardoESousa/NEMO.git@fbadd5b9f2f3c616af77e4170ec7c712ebe23044',
+  'numpy>=1.26.4,<2.4',
+  'pandas>=2.2,<3',
+  'scipy>=1.11,<2',
+  'nemophoto @ git+https://github.com/LeonardoESousa/NEMO.git@c7aa77d8a82354fe3340cd8c464cb566bcfbff7e',
   'colour-science>=0.4.4,<0.4.7'
 ]
 

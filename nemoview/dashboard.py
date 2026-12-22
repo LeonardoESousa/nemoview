@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from nemoview.dashboard_core import (HC, Workspace, example_uploads, forster_radius,
     group_uploads, kinetics, spectrum_color, spectrum_display, validate_upload,
-    format_number, relaxation_yields, relaxation_targets, emission_weighted_susceptibility,
+    format_number, relaxation_targets, emission_weighted_susceptibility,
     visible_rates, emission_visibility)
 from nemoview.dashboard_plots import (COLORS, add_spectrum, energy_diagram, figure,
     geometry_network, vial_svg, original_energy_diagram, spectral_limits)
@@ -75,12 +75,15 @@ def upload_panel():
                         a.caption(f"{u.state} ensemble · {u.rows:,} geometries")
                         names.append(b.text_input("Molecule name", placeholder="e.g. Coumarin 153",
                             key=f"name-{i}-{u.digest[:12]}", max_chars=80))
+                    legacy = st.checkbox("Use earlier 2.x final-state-only solvent reorganization",
+                        help="Applies to this upload group. Useful for files without dipole changes. "
+                             "All other equations use the current NEMO version.")
                     submitted = st.form_submit_button("Apply molecule names", type="primary", icon=":material/check:")
                 if submitted:
                     try:
-                        st.session_state.workspace = Workspace(group_uploads(parsed, names))
+                        st.session_state.workspace = Workspace(group_uploads(parsed, names, legacy_reorganization=legacy))
                         st.session_state.manifest = [{"file": u.filename, "molecule": n.strip(),
-                            "state": u.state, "sha256": u.digest} for u, n in zip(parsed, names)]
+                            "state": u.state, "sha256": u.digest, "legacy_reorganization": legacy} for u, n in zip(parsed, names)]
                         st.session_state.is_example = False
                         st.session_state.active_signature = signature
                         st.rerun()
@@ -364,12 +367,18 @@ def levels_view(ws, conditions):
         _, initial_column = st.columns([1.1, 1])
         initial = initial_column.selectbox("Initially populated state", states, key="initial-" + name)
         try:
-            rates = calculate(ws, conditions, name, "rates", initial, limits=limits)
-            rates = relaxation_yields(rates, initial)
+            local = calculate(ws, conditions, name, "rates", initial, limits=limits)
+            rates = local.copy()
             if rates.empty:
                 st.info("No transitions remain within the selected state limits.")
                 continue
-            pop = kinetics(rates, initial, *time_range)
+            if not rates.Transition.str.match(rf"^{initial}(?:->|~>)").any():
+                st.warning(f"{initial} is outside the selected state limits.")
+                continue
+            pop = kinetics(local, initial, *time_range)
+            ns, nt = local.attrs["state_limits"]
+            st.caption(f"Retained limits · S{ns} and T{nt}. Local rates are independent of excitation. "
+                       f"Kinetics starts in {initial}.")
             rates.loc[pop.attrs["terminal_rows"], "Prob"] = pop.attrs["terminal_yields_percent"]
             a, b = st.columns([1.1, 1])
             with a:
@@ -432,21 +441,27 @@ def levels_view(ws, conditions):
                     f"{state}: {value:.2f}% unresolved population" for state, value in sorted(unresolved.items()))
                     + ". Only available ensemble rates are used; no decay from these states is assumed. "
                       "S₀ therefore need not reach 100%.")
-            filtered = visible_rates(rates, cutoff)
-            table = filtered.rename(columns={"Rate": "Rate (s⁻¹)", "Error": "Error (s⁻¹)", "Prob": "Yield (%)",
+            rates["Local (%)"] = local.Prob
+            rates["Terminal (%)"] = rates.Transition.map(pop.attrs["channel_yields_percent"])
+            filtered = visible_rates(rates, cutoff).drop(columns="Prob")
+            table = filtered.rename(columns={"Rate": "Rate (s⁻¹)", "Error": "Error (s⁻¹)",
                 "AvgDE+L": "Mean gap (eV)", "AvgCoupling": "Coupling (meV)",
                 "AvgSigma": "Width (eV)", "AvgConc": "Participation (%)"})
             display_table = table.drop(columns=["Rate (s⁻¹)", "Error (s⁻¹)"]).copy()
             display_table.insert(1, "Rate ± error (s⁻¹)",
                                  [format_number(r, e, "") for r, e in zip(filtered.Rate, filtered.Error)])
             st.dataframe(display_table, hide_index=True, width="stretch", column_config={
-                **{c: st.column_config.NumberColumn(format="%.2f") for c in ["Yield (%)", "Participation (%)"]},
+                **{c: st.column_config.NumberColumn(format="%.2f") for c in ["Local (%)", "Terminal (%)", "Participation (%)"]},
                 **{c: st.column_config.NumberColumn(format="%.3f") for c in ["Mean gap (eV)", "Coupling (meV)", "Width (eV)"]}})
-            st.caption(f"Table and rate download use the {cutoff}% yield cutoff; kinetics uses all rates. "
-                       "S0 channels: cumulative kinetic yields, checked against the infinite-time solution, including recycling. Other channels: local branching percentages. A displayed 0.00% may be nonzero below the rounding precision.")
-            a, _ = st.columns([1.1, 1])
+            st.caption("Local branching fractions use competing rates from each source. "
+                       "Terminal yields include spin transfer and recycling. The display cutoff "
+                       "does not affect kinetics or the full downloads.")
+            a, b = st.columns(2)
             with a:
-                download_table(table, "Download rates", "rates-" + name)
+                download_table(local.rename(columns={"Prob": "Local (%)"}), "Download all local rates", "rates-" + name)
+            with b:
+                download_table(rates[["Transition", "Terminal (%)"]].dropna(),
+                               "Download terminal yields", "yields-" + name + "-" + initial)
         except Exception as exc:
             st.error(f"{name}: {exc}")
 
@@ -537,6 +552,21 @@ def main():
     ws = st.session_state.workspace
     if st.session_state.get("is_example"):
         st.badge("Synthetic example · illustrative data", color="orange", icon=":material/science:")
+    if any(e.legacy_reorganization for m in ws.molecules.values() for e in m.ensembles.values()):
+        st.warning("Earlier 2.x solvent model active for this library (final-state-only reorganization).")
+    with st.expander("Ensemble provenance"):
+        manifest = pd.DataFrame(st.session_state.manifest)
+        manifest["PCM correction"] = [
+            ws.molecules[row.molecule].ensemble(row.state).data.get(
+                "pcm_correction", pd.Series(["unrecorded"])).iloc[0]
+            for row in manifest.itertuples()]
+        st.dataframe(manifest, hide_index=True)
+        for name, mol in ws.molecules.items():
+            for state, ensemble in mol.ensembles.items():
+                scores = ensemble.data.filter(regex=r"^match_[st]\d+$")
+                if not scores.empty:
+                    st.caption(f"{name} · {state} · vacuum–PCM matching scores by vacuum root")
+                    st.dataframe(scores.describe().T, width="stretch")
     st.subheader("Analysis")
     view = st.segmented_control("Analysis", ["Spectra", "Energy & kinetics", "Susceptibility", "Transition network"],
         default="Spectra", width="stretch", label_visibility="collapsed")

@@ -18,7 +18,18 @@
 
 2 - Examples of ensemble files for testing can be found [here](https://github.com/LeonardoESousa/nemoview/tree/main/Tutorial).
 
-## How to install it?
+## Installing stream_conv with NEMO 2.1 and spec2epsilon
+
+In a fresh Python 3.12 virtual environment with Git installed, run
+
+```sh
+python -m pip install git+https://github.com/LeonardoESousa/nemoview.git@stream_conv git+https://github.com/LeonardoESousa/spec2epsilon.git@6e37ad497502e5735d915aed01efe06d8005eb81
+python -m pip check
+```
+
+NemoView installs the tested revision of NEMO from `twocalc_rot` automatically.
+
+## Installing the released or default version
 
 The easiest way to install is to use pip:
 
@@ -43,3 +54,16 @@ The application will open in your browser.
 ## Tutorial
 
 For details on the analyses available in **NEMOview**, check the [tutorial](https://github.com/LeonardoESousa/nemoview/tree/main/Tutorial/Tutorial.md).
+## NEMO 2.1 integration
+
+Launch with `nemoview`. Upload 2.x CSV ensembles and group states by molecule.
+For older 2.x data without signed dipole changes, raw emission remains
+available. Select final-state-only reorganization on upload to compute
+rates with that earlier solvent model. NEMO 1.x files are unsupported.
+
+NEMO supplies the state limits, local branching fractions, instantaneous
+relaxation routes, unresolved populations and time evolution. Excitation
+changes kinetic yields only. The table and diagram use a display cutoff.
+Full local rates and integrated terminal yields have separate downloads.
+The provenance panel includes file hashes and shows vacuum-root matching
+scores and the PCM correction when present.

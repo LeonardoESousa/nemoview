@@ -45,7 +45,8 @@ def test_actual_molecule_absorption_emission_and_rates(workspace):
     assert emission.rate > 0
     rates = ws.calculate("Aurora", "rates", "S1", 2.38, 1.4)
     assert set(mol.states) == {"S0", "S1", "T1"}
-    assert rates.loc[rates.Transition.str.endswith("S0"), "Prob"].sum() == pytest.approx(100)
+    assert ws.calculate("Aurora", "rates", "T1", 2.38, 1.4) is rates
+    np.testing.assert_allclose(rates.groupby(rates.Transition.str[:2]).Prob.sum(), 100)
     assert "Geometry" in breakdown
 
 
@@ -111,3 +112,31 @@ def test_forster_zero_and_positive_overlap(workspace):
     assert r > 0 and np.isfinite(err)
     r2, _ = forster_radius(a,e,e.rate,e.error,4*(2/3))
     assert r2/r == pytest.approx(4**(1/6))
+
+
+def test_early_twocalc_can_show_emission_without_isc_or_consent_to_legacy():
+    uploads, _ = example_uploads()
+    d = pd.read_csv(BytesIO(uploads[1].content))
+    d["dmu_s1_x"] = np.nan
+    d["pcm_correction"] = "ss"
+    d["match_s1"] = .9
+    u = validate_upload("early.lx", d.to_csv(index=False).encode())
+    ws = Workspace(group_uploads([u], ["A"]))
+    _, spectrum, detail = ws.calculate("A", "emission", "S1", 3, 1.4)
+    assert spectrum.rate > 0 and "S1->S0" in detail
+    d = d.drop(columns=d.filter(regex="^dmu_").columns)
+    u = validate_upload("early.lx", d.to_csv(index=False).encode())
+    ws = Workspace(group_uploads([u], ["A"]))
+    with pytest.raises(ValueError, match="dipole"):
+        ws.calculate("A", "rates", "S1", 3, 1.4)
+    ws = Workspace(group_uploads([u], ["A"], legacy_reorganization=True))
+    assert ws.calculate("A", "rates", "S1", 3, 1.4).Prob.sum() == pytest.approx(100)
+
+
+def test_viewer_uses_nearest_lower_state_and_nemo_solver():
+    from nemo.kinetics import kinetics as solver
+    assert kinetics is solver
+    channels = pd.DataFrame({"Transition": ["T1~>S3", "S2->S0", "S1->S0"], "Rate": [5, 2, 1]})
+    pop = kinetics(channels, "T1")
+    assert pop.attrs["relaxation_targets"] == {"S3": "S2"}
+    assert pop.attrs["channel_yields_percent"] == {"S1->S0": 0., "S2->S0": 100.}
